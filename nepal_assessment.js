@@ -163,19 +163,28 @@ async function submitDirect(){
  finally{if(btn?.isConnected)btn.disabled=false}
 }
 let gradebookRows=[],gradebookLoaded=false,gradebookLoading=false;
-let aiBatchRunning=false,aiBatchCancel=false;
+let aiBatchRunning=false,aiBatchCancel=false,bulkConfirmRunning=false;
 function classGradeRows(){const v=el('na-gb-class')?.value||'all';return v==='all'?gradebookRows:gradebookRows.filter(r=>r.clazz===Number(v));}
-function selectedGradeRows(){let rows=classGradeRows();if(el('na-gb-ai-pending-only')?.checked)rows=rows.filter(r=>r.submitted&&r.aiStatus==='pending');if(el('na-gb-status-pending-only')?.checked)rows=rows.filter(r=>r.status==='미채점');return rows;}
+function reviewOnly(){return !!el('na-gb-review-only')?.checked;}
+function aiGradebookMeta(proposal,loaded=true){
+ const complete=currentAI(proposal??null);
+ const needsReview=complete?proposal.details.questions.some(q=>!['정확','오개념','부분정확','교사확인'].includes(q.judgment)||SUBJECTIVE_IDS.includes(q.key)&&['부분정확','교사확인'].includes(q.judgment)&&q.reason!=='미응답 — 기본점수 적용'):null;
+ return {aiStatus:!loaded?'unknown':!proposal?'pending':complete?'complete':'old',needsReview};
+}
+function requiresTeacherReview(r){return r.submitted&&r.status!=='확정'&&r.aiStatus==='complete'&&r.needsReview===true;}
+function canBulkConfirm(r){return r.submitted&&!!r.uid&&r.status!=='확정'&&r.aiStatus==='complete'&&r.needsReview===false;}
+function selectedGradeRows(ignoreReview=false){let rows=classGradeRows();if(el('na-gb-ai-pending-only')?.checked)rows=rows.filter(r=>r.submitted&&r.aiStatus==='pending');if(el('na-gb-status-pending-only')?.checked)rows=rows.filter(r=>r.status==='미채점');if(!ignoreReview&&reviewOnly())rows=rows.filter(requiresTeacherReview);return rows;}
 function eligibleForBatch(rows){return rows.filter(r=>r.submitted&&r.uid&&r.status!=='확정');}
 function showGradebook(){
  const box=el('na-gb-table'),status=el('na-gb-status'),csv=el('na-gb-csv');
  if(!box||!status||!gradebookLoaded)return;
- const whole=classGradeRows(),list=selectedGradeRows(),submitted=whole.filter(r=>r.submitted).length,confirmed=whole.filter(r=>r.status==='확정').length,aiFinished=whole.filter(r=>r.aiStatus==='complete').length;
- status.textContent='현재 표시 '+list.length+'명 / 조회 범위 전체 '+whole.length+'명 · 제출 '+submitted+'명 / AI 1차 완료 '+aiFinished+'명 / 점수 확정 '+confirmed+'명 / 최종 미확정 '+(submitted-confirmed)+'명 / 미제출 '+(whole.length-submitted)+'명 · 미로그인 학생은 명단에 없을 수 있습니다.';
- csv.disabled=list.length===0||aiBatchRunning;
- const batch=el('na-ai-batch');if(batch)batch.disabled=aiBatchRunning||el('na-gb-class')?.value==='all'||!eligibleForBatch(list).length;
- const pending=el('na-ai-batch-pending');if(pending)pending.disabled=aiBatchRunning||!eligibleForBatch(whole).some(r=>r.aiStatus==='pending');
- const allButton=el('na-ai-batch-all');if(allButton)allButton.disabled=aiBatchRunning||!eligibleForBatch(gradebookRows).length;
+ const whole=classGradeRows(),list=selectedGradeRows(),submitted=whole.filter(r=>r.submitted).length,confirmed=whole.filter(r=>r.status==='확정').length,aiFinished=whole.filter(r=>r.aiStatus==='complete').length,reviewCount=whole.filter(requiresTeacherReview).length,readyCount=whole.filter(canBulkConfirm).length;
+ status.textContent='현재 표시 '+list.length+'명 / 조회 범위 전체 '+whole.length+'명 · 제출 '+submitted+'명 / AI 1차 완료 '+aiFinished+'명 / 점수 확정 '+confirmed+'명 / 최종 미확정 '+(submitted-confirmed)+'명 / 미제출 '+(whole.length-submitted)+'명 · 교사 검토 필요 '+reviewCount+'명 / 검토 없이 확정 가능 '+readyCount+'명 · 미로그인 학생은 명단에 없을 수 있습니다.';
+ csv.disabled=selectedGradeRows(true).length===0||aiBatchRunning||bulkConfirmRunning;
+ const bulk=el('na-gb-confirm-clear');if(bulk){bulk.disabled=aiBatchRunning||bulkConfirmRunning||gradebookLoading||!readyCount;bulk.textContent='검토 불필요 학생 일괄 확정 ('+readyCount+'명)';}
+ const batch=el('na-ai-batch');if(batch)batch.disabled=aiBatchRunning||bulkConfirmRunning||el('na-gb-class')?.value==='all'||!eligibleForBatch(selectedGradeRows(true)).length;
+ const pending=el('na-ai-batch-pending');if(pending)pending.disabled=aiBatchRunning||bulkConfirmRunning||!eligibleForBatch(whole).some(r=>r.aiStatus==='pending');
+ const allButton=el('na-ai-batch-all');if(allButton)allButton.disabled=aiBatchRunning||bulkConfirmRunning||!eligibleForBatch(gradebookRows).length;
  const val=(v)=>esc(v==null?'—':v);
  box.innerHTML=list.length?'<table class="na-table"><thead><tr><th>반</th><th>번호</th><th>이름(등록명)</th><th>구글 계정 ID</th><th>개념 설계<br>30점</th><th>알고리즘 적용<br>30점</th><th>이해·설명<br>40점</th><th>총점<br>100점</th><th>AI 1차 채점</th><th>상태·주의</th><th>상세</th></tr></thead><tbody>'+
  list.map(x=>{
@@ -184,13 +193,13 @@ function showGradebook(){
   const aiStyle=x.aiStatus==='complete'?'na-ai-done':x.aiStatus==='old'||x.aiStatus==='unknown'?'na-ai-warning':'na-ai-pending';
   const scores=score?'<td>'+val(score.design)+'</td><td>'+val(score.implementation)+'</td><td>'+val(score.report)+'</td><td><strong>'+val(score.total)+'</strong></td>':'<td>—</td><td>—</td><td>—</td><td>—</td>';
   return '<tr><td>'+val(x.clazz)+'</td><td>'+val(x.number)+'</td><td>'+val(x.name)+'</td><td>'+val(x.accountId)+'</td>'+scores+
-   '<td><span class="'+aiStyle+'">'+val(aiLabel)+'</span></td><td>'+val(x.status)+(x.warning?'<div class="na-muted" style="color:#ffe6a0">'+val(x.warning)+'</div>':'')+'</td><td>'+
+   '<td><span class="'+aiStyle+'">'+val(aiLabel)+'</span></td><td>'+val(x.status)+(requiresTeacherReview(x)?'<div class="na-ai-warning">부분정확·교사확인</div>':'')+(x.warning?'<div class="na-muted" style="color:#ffe6a0">'+val(x.warning)+'</div>':'')+'</td><td>'+
    (x.submitted?'<button type="button" class="na-btn" data-gb-uid="'+val(x.uid)+'">보기</button>':'—')+'</td></tr>';
- }).join('')+'</tbody></table>':'<p class="na-muted">선택한 반에서 확인된 계정·제출 기록이 없습니다.</p>';
+ }).join('')+'</tbody></table>':'<p class="na-muted">선택한 조건에 해당하는 학생이 없습니다.</p>';
 }
 function exportGradebook(){
  if(!gradebookLoaded)return;
- const current=el('na-gb-class')?.value||'all',data=selectedGradeRows();
+ const current=el('na-gb-class')?.value||'all',data=selectedGradeRows(true);
  if(!data.length)return;
  const rows=[['학년','반','번호','이름(등록명)','구글 계정 ID','개념 설계','알고리즘 적용','이해·설명','총점','AI 1차 채점','상태','확인 필요']];
  data.forEach(x=>rows.push([x.grade,x.clazz,x.number??'',x.name,x.accountId,x.score?.design??'',x.score?.implementation??'',x.score?.report??'',x.score?.total??'',!x.submitted?'—':x.aiStatus==='complete'?'완료':x.aiStatus==='old'?'이전 기준':x.aiStatus==='unknown'?'확인 불가':'미채점',x.status,x.warning||'']));
@@ -201,7 +210,7 @@ function exportGradebook(){
  document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1200);
 }
 async function fetchGradebook(){
- if(gradebookLoading||!ctx?.isTeacher)return;
+ if(gradebookLoading||bulkConfirmRunning||!ctx?.isTeacher)return;
  const state=el('na-gb-status'),button=el('na-gb-refresh');
  if(!state)return;
  gradebookLoading=true;if(button)button.disabled=true;
@@ -228,14 +237,12 @@ async function fetchGradebook(){
   if(current!==token)return;
   gradebookRows=result.data.rows.map(row=>{
    const proposal=aiReviews?.[row.uid];
-   const complete=COMPATIBLE_AI_RUBRICS.includes(proposal?.rubricVersion)&&
-    Array.isArray(proposal.details?.questions)&&proposal.details.questions.length===17;
-   return {...row,aiStatus:aiReviews===null?'unknown':!proposal?'pending':complete?'complete':'old'};
+   return {...row,...aiGradebookMeta(proposal,aiReviews!==null)};
   });
   gradebookLoaded=true;showGradebook();
  }catch(e){
   if(current===token){gradebookLoaded=false;state.textContent='⚠ 반별 성적표 조회 실패: '+String(e.code||e.message||e)+' · 신규 Firebase 함수 배포를 확인하세요. 성적표와 학생별 상세 보기를 사용할 수 없습니다. 서버 채점표 함수를 확인해 주세요.';}
- }finally{gradebookLoading=false;if(button?.isConnected)button.disabled=false}
+ }finally{gradebookLoading=false;if(button?.isConnected)button.disabled=false;if(current===token&&gradebookLoaded)showGradebook()}
 }
 
 
@@ -255,13 +262,13 @@ function confirmAIDataUse(){
  aiPrivacyAcknowledged=true;return true;
 }
 async function runBatchAI(mode='class'){
- if(aiBatchRunning||!ctx?.isTeacher||!gradebookLoaded)return;
+ if(aiBatchRunning||bulkConfirmRunning||!ctx?.isTeacher||!gradebookLoaded)return;
  const clazz=el('na-gb-class')?.value||'all';
  if(mode==='class'&&clazz==='all'){message('선택 학급 일괄 채점은 1개 반을 선택하세요. 전체 학급은 [전체 1학년 AI 일괄 채점]을 사용하세요.');return;}
- const source=mode==='all'?gradebookRows:mode==='pending'?classGradeRows():selectedGradeRows();
+ const source=mode==='all'?gradebookRows:mode==='pending'?classGradeRows():selectedGradeRows(true);
  const students=eligibleForBatch(source).filter(r=>mode!=='pending'||r.aiStatus==='pending');
  const scope=mode==='all'?'전체 1학년':clazz==='all'?'전체 1학년':clazz+'반';
- const qualifier=mode==='pending'?'AI 미채점 학생':mode==='all'?'제출·미확정 학생':'현재 화면의 제출·미확정 학생';
+ const qualifier=mode==='pending'?'AI 미채점 학생':mode==='all'?'제출·미확정 학생':'선택 학급의 제출·미확정 학생';
  if(!students.length){message(scope+'에 '+qualifier+'이 없습니다.');return;}
  if(!confirmAIDataUse())return;
  const cached=students.filter(r=>r.aiStatus==='complete').length;
@@ -272,7 +279,7 @@ async function runBatchAI(mode='class'){
   '\n확정된 학생 및 미제출 학생은 제외합니다. 채점 중에는 이 화면을 열어 두세요.'))return;
  aiBatchRunning=true;aiBatchCancel=false;
  const opened=token,stop=el('na-ai-stop'),state=el('na-ai-batch-status');
- ['na-ai-batch','na-ai-batch-pending','na-ai-batch-all','na-gb-refresh','na-gb-csv'].forEach(id=>{
+ ['na-ai-batch','na-ai-batch-pending','na-ai-batch-all','na-gb-refresh','na-gb-csv','na-gb-confirm-clear'].forEach(id=>{
    const button=el(id);if(button)button.disabled=true;
  });
  if(stop)stop.disabled=false;
@@ -287,7 +294,7 @@ async function runBatchAI(mode='class'){
     // 서버의 유효한 기존 AI 결과는 재사용하며, 명시적인 재채점(refresh)은 실행하지 않음.
     const response=await callable({uid:row.uid});
     if(!COMPATIBLE_AI_RUBRICS.includes(response.data?.rubricVersion))throw Error('AI 채점 결과가 17문항 형식이 아닙니다. Firebase Functions를 확인해 주세요.');
-    ok++;consecutiveErrors=0;row.aiStatus='complete';
+    ok++;consecutiveErrors=0;Object.assign(row,aiGradebookMeta(response.data));
     if(teacherUid===row.uid&&opened===token){aiResult=response.data;showAI();}
    }catch(e){
     const msg=String(e.code||e.message||e);
@@ -311,17 +318,65 @@ async function runBatchAI(mode='class'){
  }
 }
 
+async function bulkConfirmClear(){
+ if(bulkConfirmRunning||aiBatchRunning||gradebookLoading||!ctx?.isTeacher||!gradebookLoaded)return;
+ const candidates=classGradeRows().filter(canBulkConfirm);
+ const clazz=el('na-gb-class')?.value||'all',scope=clazz==='all'?'전체 1학년':clazz+'반';
+ if(!candidates.length)return;
+ if(!confirm(scope+'의 AI 채점 완료·검토 불필요·미확정 학생 '+candidates.length+'명의 점수를 일괄 확정할까요?\n부분정확·교사확인 학생과 기존 확정 학생은 제외합니다.\n현재 배점 기준으로 계산하며 학생에게 점수를 자동 공개하지 않습니다.'))return;
+ bulkConfirmRunning=true;
+ const opened=token,db=ctx.db,user=ctx.user.uid,stamp=ctx.fb.database.ServerValue.TIMESTAMP;
+ const state=el('na-gb-confirm-state'),refresh=el('na-gb-refresh');
+ if(refresh)refresh.disabled=true;
+ showGradebook();
+ let done=0,ok=0,skipped=0,failed=0,firstError='';
+ try{
+  for(const row of candidates){
+   if(opened!==token)break;
+   if(state)state.textContent=scope+' 일괄 확정 '+(done+1)+'/'+candidates.length+'명 · 성공 '+ok+' / 제외 '+skipped+' / 실패 '+failed;
+   try{
+    const [subSnap,aiSnap]=await Promise.all([db.ref(ROOT+'/submissions/'+row.uid).once('value'),db.ref(ROOT+'/aiReviews/'+row.uid).once('value')]);
+    const doc=subSnap.val(),proposal=aiSnap.val();
+    Object.assign(row,aiGradebookMeta(proposal));
+    if(!doc||!QUESTION_IDS.every(id=>Object.hasOwn(questionAnswers(doc),id))||!currentAI(proposal)||!proposal.details.questions.every(q=>['정확','오개념','부분정확','교사확인'].includes(q.judgment))){skipped++;continue;}
+    const result=calculatedReview(doc,proposal,{});
+    if(!result||result.ambiguousIds.length){row.needsReview=!!result?.ambiguousIds.length;skipped++;continue;}
+    const signature=currentQuestionSignature(proposal);
+    const latest=(await db.ref(ROOT+'/aiReviews/'+row.uid).once('value')).val();
+    if(!currentAI(latest)||currentQuestionSignature(latest)!==signature){Object.assign(row,aiGradebookMeta(latest));skipped++;continue;}
+    if(opened!==token)break;
+    const document={design:result.design,implementation:result.implementation,report:result.report,
+     note:'부분정확·교사확인 문항 없음 — 교사 일괄 확정',reviewedAt:stamp,reviewedBy:user,
+     aiRubricVersion:AI_RUBRIC_VERSION,aiQuestionSignature:signature,questionOverrides:{}};
+    const tx=await db.ref(ROOT+'/reviews/'+row.uid).transaction(old=>old===null?document:undefined,undefined,false);
+    if(tx.committed){ok++;row.status='확정';row.score={design:result.design,implementation:result.implementation,report:result.report,total:result.total};}
+    else skipped++;
+   }catch(e){failed++;if(!firstError)firstError=String(e.code||e.message||e);}
+   finally{done++;}
+  }
+ }finally{
+  bulkConfirmRunning=false;
+  if(opened===token){
+   if(refresh)refresh.disabled=false;
+   showGradebook();
+   if(state)state.textContent=scope+' 일괄 확정 완료 · 성공 '+ok+'명 / 제외 '+skipped+'명 / 실패 '+failed+'명'+(firstError?' · '+firstError:'');
+   await fetchGradebook();
+  }
+ }
+}
 async function teacherOpen(t){
  shell('📊 수행평가 제출·채점 현황','최종 제출본을 확인하고 AI 채점 제안을 참고하여 교사가 점수를 확정합니다.');
  const classSnap=await ctx.db.ref('nepal-v27/public/settings/classCount').once('value').catch(()=>null);
  if(t!==token)return;
  const classValue=Number(classSnap?.val());
  const classLimit=Number.isInteger(classValue)&&classValue>=11&&classValue<=20?classValue:11;
- el('na-body').innerHTML='<div class="na-card"><h3>🛡 반별 수행평가 공개 설정</h3><p>공개할 반만 선택하세요. 처음에는 모든 반이 비공개이며 기존 전체 공개 설정은 사용하지 않습니다. 한 반을 닫아도 다른 반과 이미 제출한 답안에는 영향이 없습니다.</p><div id="na-release-list" class="na-release-list">반별 공개 상태를 확인하는 중…</div><div id="na-release-state" class="na-muted" role="status"></div></div><div class="na-card">AI는 객관식을 정답표로 계산하고 서술형 답변을 바탕으로 1차 채점안을 제안합니다. 학생 이름과 연락처 등 일반적인 식별정보는 가려 전송하지만 자유서술에 개인정보가 포함되지 않았는지 교사가 확인하고 학교 지침에 따라 이용하세요. 교사가 최종 점수를 확정하며, AI 제안은 학생에게 공개되지 않습니다.</div><details class="na-card na-gradebook-details"><summary class="na-gradebook-summary">📊 반별 수행평가 성적표 <span class="na-muted">클릭하여 펼치기 / 접기</span></summary><p class="na-muted">2026학년도 1학년 · 구글 계정 26-10101은 1학년 1반 1번입니다. 이름은 학생 등록명과 연결하며 교사 확정점수만 표시합니다.</p><div class="na-actions"><label for="na-gb-class">학급 선택</label><select id="na-gb-class" style="padding:9px;color:#fff;background:#0b2a3e;border:1px solid #5c8bac;border-radius:8px"><option value="all">전체 1학년</option>'+Array.from({length:classLimit},(_,i)=>'<option value="'+(i+1)+'">'+(i+1)+'반</option>').join('')+'</select><label class="na-gb-filter" style="display:inline-flex;align-items:center;gap:7px;padding:7px 10px;border:1px solid #5c8bac;border-radius:9px;background:#102f42"><input id="na-gb-ai-pending-only" type="checkbox"> AI 1차 채점 · 미채점만</label><label class="na-gb-filter" style="display:inline-flex;align-items:center;gap:7px;padding:7px 10px;border:1px solid #5c8bac;border-radius:9px;background:#102f42"><input id="na-gb-status-pending-only" type="checkbox"> 상태·주의 · 미채점만</label><button id="na-gb-refresh" type="button" class="na-btn">↻ 조회</button><button id="na-gb-csv" type="button" class="na-btn" disabled>CSV 내려받기</button></div><div id="na-gb-status" class="na-muted">학교 계정과 성적표를 불러오는 중…</div><div class="na-card" style="margin:14px 0"><h3>🤖 AI 1차 일괄 채점</h3><p class="na-muted">AI 미채점자만 골라서 실행하거나 전체 1학년을 한 번에 처리할 수 있습니다. 교사 점수 확정 학생과 미제출 학생은 제외합니다. 기존 AI 완료 결과는 서버에서 재사용하며 새로운 분석에는 API 비용이 발생할 수 있습니다. 채점 중에는 이 화면을 열어 두세요.</p><div class="na-actions"><button id="na-ai-batch" class="na-btn" disabled>선택 학급 AI 일괄 채점</button><button id="na-ai-batch-pending" class="na-btn" disabled>AI 미채점자만 일괄 채점</button><button id="na-ai-batch-all" class="na-btn primary" disabled>전체 1학년 AI 일괄 채점</button><button id="na-ai-stop" class="na-btn" disabled>⏹ 중단</button></div><div id="na-ai-batch-status" class="na-muted" role="status">조회 후 일괄 채점할 범위를 선택하세요.</div></div><div id="na-gb-table" style="overflow:auto;max-height:62vh;margin-top:12px"></div></details><div id="na-review"></div>';
+ el('na-body').innerHTML='<div class="na-card"><h3>🛡 반별 수행평가 공개 설정</h3><p>공개할 반만 선택하세요. 처음에는 모든 반이 비공개이며 기존 전체 공개 설정은 사용하지 않습니다. 한 반을 닫아도 다른 반과 이미 제출한 답안에는 영향이 없습니다.</p><div id="na-release-list" class="na-release-list">반별 공개 상태를 확인하는 중…</div><div id="na-release-state" class="na-muted" role="status"></div></div><div class="na-card">AI는 객관식을 정답표로 계산하고 서술형 답변을 바탕으로 1차 채점안을 제안합니다. 학생 이름과 연락처 등 일반적인 식별정보는 가려 전송하지만 자유서술에 개인정보가 포함되지 않았는지 교사가 확인하고 학교 지침에 따라 이용하세요. 교사가 최종 점수를 확정하며, AI 제안은 학생에게 공개되지 않습니다.</div><details class="na-card na-gradebook-details"><summary class="na-gradebook-summary">📊 반별 수행평가 성적표 <span class="na-muted">클릭하여 펼치기 / 접기</span></summary><p class="na-muted">2026학년도 1학년 · 구글 계정 26-10101은 1학년 1반 1번입니다. 이름은 학생 등록명과 연결하며 교사 확정점수만 표시합니다.</p><div class="na-actions"><label for="na-gb-class">학급 선택</label><select id="na-gb-class" style="padding:9px;color:#fff;background:#0b2a3e;border:1px solid #5c8bac;border-radius:8px"><option value="all">전체 1학년</option>'+Array.from({length:classLimit},(_,i)=>'<option value="'+(i+1)+'">'+(i+1)+'반</option>').join('')+'</select><label class="na-gb-filter" style="display:inline-flex;align-items:center;gap:7px;padding:7px 10px;border:1px solid #5c8bac;border-radius:9px;background:#102f42"><input id="na-gb-review-only" type="checkbox" checked> 교사 검토 필요만</label><label class="na-gb-filter" style="display:inline-flex;align-items:center;gap:7px;padding:7px 10px;border:1px solid #5c8bac;border-radius:9px;background:#102f42"><input id="na-gb-ai-pending-only" type="checkbox"> AI 1차 채점 · 미채점만</label><label class="na-gb-filter" style="display:inline-flex;align-items:center;gap:7px;padding:7px 10px;border:1px solid #5c8bac;border-radius:9px;background:#102f42"><input id="na-gb-status-pending-only" type="checkbox"> 상태·주의 · 미채점만</label><button id="na-gb-refresh" type="button" class="na-btn">↻ 조회</button><button id="na-gb-csv" type="button" class="na-btn" disabled>CSV 내려받기</button></div><p class="na-muted">교사 검토 필요 필터는 AI 완료·미확정 학생 중 부분정확 또는 교사확인 문항이 있는 경우만 표시합니다. CSV는 이 필터와 무관하게 기존 범위를 내보냅니다.</p><div id="na-gb-status" class="na-muted">학교 계정과 성적표를 불러오는 중…</div><div class="na-actions" style="margin-top:12px"><button id="na-gb-confirm-clear" class="na-btn primary" type="button" disabled>검토 불필요 학생 일괄 확정</button></div><div id="na-gb-confirm-state" class="na-muted" role="status"></div><div class="na-card" style="margin:14px 0"><h3>🤖 AI 1차 일괄 채점</h3><p class="na-muted">AI 미채점자만 골라서 실행하거나 전체 1학년을 한 번에 처리할 수 있습니다. 교사 점수 확정 학생과 미제출 학생은 제외합니다. 기존 AI 완료 결과는 서버에서 재사용하며 새로운 분석에는 API 비용이 발생할 수 있습니다. 채점 중에는 이 화면을 열어 두세요.</p><div class="na-actions"><button id="na-ai-batch" class="na-btn" disabled>선택 학급 AI 일괄 채점</button><button id="na-ai-batch-pending" class="na-btn" disabled>AI 미채점자만 일괄 채점</button><button id="na-ai-batch-all" class="na-btn primary" disabled>전체 1학년 AI 일괄 채점</button><button id="na-ai-stop" class="na-btn" disabled>⏹ 중단</button></div><div id="na-ai-batch-status" class="na-muted" role="status">조회 후 일괄 채점할 범위를 선택하세요.</div></div><div id="na-gb-table" style="overflow:auto;max-height:62vh;margin-top:12px"></div></details><div id="na-review"></div>';
  gradebookRows=[];gradebookLoaded=false;gradebookLoading=false;aiBatchCancel=true;
  el('na-gb-class').onchange=showGradebook;
- el('na-gb-ai-pending-only').onchange=showGradebook;
- el('na-gb-status-pending-only').onchange=showGradebook;
+ el('na-gb-review-only').onchange=()=>{if(reviewOnly()){el('na-gb-ai-pending-only').checked=false;el('na-gb-status-pending-only').checked=false;}showGradebook();};
+ el('na-gb-ai-pending-only').onchange=()=>{if(el('na-gb-ai-pending-only').checked)el('na-gb-review-only').checked=false;showGradebook();};
+ el('na-gb-confirm-clear').onclick=bulkConfirmClear;
+ el('na-gb-status-pending-only').onchange=()=>{if(el('na-gb-status-pending-only').checked)el('na-gb-review-only').checked=false;showGradebook();};
  el('na-gb-refresh').onclick=fetchGradebook;
  el('na-gb-csv').onclick=exportGradebook;
  el('na-ai-batch').onclick=()=>runBatchAI('class');
@@ -397,8 +452,8 @@ const EXPLANATION_KEYS={
  Q17:'자신이 선택한 엔트리 블록에서 변수·조건·반복·리스트 중 관련 개념과 작동 과정을 구체적으로 설명한다.'
 };
 let savedReview=null,reviewOverrides={};
-function questionAnswers(){
- const answers={},fields=teacherDoc?.fields||{};
+function questionAnswers(doc=teacherDoc){
+ const answers={},fields=doc?.fields||{};
  for(const [key,ids] of Object.entries(QUESTION_GROUPS)){
   for(const line of String(fields[key]||'').split(/\r?\n/)){
    const found=/^(Q\d{2}):\s*(.*?)\s*$/.exec(line);
@@ -407,26 +462,26 @@ function questionAnswers(){
  }
  return answers;
 }
-function currentAI(){
- const questions=aiResult?.details?.questions;
- return !!aiResult&&COMPATIBLE_AI_RUBRICS.includes(aiResult.rubricVersion)&&
-  [30,25,20,15].includes(aiResult.design)&&[30,25,20,15].includes(aiResult.implementation)&&
-  [40,30,20,10].includes(aiResult.report)&&Array.isArray(questions)&&questions.length===17&&
-  QUESTION_IDS.every(id=>questions.some(q=>q.key===id));
+function currentAI(proposal=aiResult){
+ const questions=proposal?.details?.questions;
+ return !!proposal&&COMPATIBLE_AI_RUBRICS.includes(proposal.rubricVersion)&&
+  [30,25,20,15].includes(proposal.design)&&[30,25,20,15].includes(proposal.implementation)&&
+  [40,30,20,10].includes(proposal.report)&&Array.isArray(questions)&&questions.length===17&&
+  QUESTION_IDS.every(id=>questions.some(q=>q?.key===id));
 }
-function currentQuestionSignature(){
- return currentAI()?QUESTION_IDS.map(id=>{
-  const q=aiResult.details.questions.find(v=>v.key===id);
+function currentQuestionSignature(proposal=aiResult){
+ return currentAI(proposal)?QUESTION_IDS.map(id=>{
+  const q=proposal.details.questions.find(v=>v.key===id);
   return id+':'+q.judgment;
  }).join('|'):'';
 }
-function reviewQuestionMeta(){
- const answers=questionAnswers(),judgments=new Map((aiResult?.details?.questions||[]).map(q=>[q.key,q]));
+function reviewQuestionMeta(doc=teacherDoc,ai=aiResult){
+ const answers=questionAnswers(doc),judgments=new Map((ai?.details?.questions||[]).map(q=>[q.key,q]));
  return QUESTION_IDS.map(id=>{
   const answer=String(answers[id]||'').trim(),proposal=judgments.get(id)||null;
   const isObjective=Object.hasOwn(CORRECT_CHOICES,id);
-  const verdict=!answer?'미응답':currentAI()?String(proposal?.judgment||'교사확인'):'AI 채점 전';
-  const ambiguous=!isObjective&&!!answer&&currentAI()&&(verdict==='부분정확'||verdict==='교사확인');
+  const verdict=!answer?'미응답':currentAI(ai)?String(proposal?.judgment||'교사확인'):'AI 채점 전';
+  const ambiguous=!isObjective&&!!answer&&currentAI(ai)&&(verdict==='부분정확'||verdict==='교사확인');
   return {id,answer,proposal,isObjective,verdict,ambiguous,
    expected:isObjective?CORRECT_CHOICES[id]:EXPLANATION_KEYS[id]};
  });
@@ -436,14 +491,14 @@ function scoreFromAccepted(correct,area){
  if(area==='application')return correct===6?30:correct===5?25:correct===4?20:15;
  return correct===5?30:correct===4?25:correct===3?20:15;
 }
-function calculatedReview(){
- if(!currentAI())return null;
- const meta=reviewQuestionMeta();
+function calculatedReview(doc=teacherDoc,ai=aiResult,overrides=reviewOverrides){
+ if(!currentAI(ai))return null;
+ const meta=reviewQuestionMeta(doc,ai);
  const accepted=new Set(meta.filter(q=>{
   if(!q.answer)return false;
   if(q.isObjective)return q.answer===q.expected;
   if(q.verdict==='정확')return true;
-  return q.ambiguous&&reviewOverrides[q.id]===true;
+  return q.ambiguous&&overrides[q.id]===true;
  }).map(q=>q.id));
  const concept=CONCEPT_IDS.filter(id=>accepted.has(id)).length;
  const application=APPLICATION_IDS.filter(id=>accepted.has(id)).length;
@@ -633,7 +688,7 @@ function showAI(){
 }
 async function runAI(){
  const btn=el('na-run-ai');
- if(!btn||!teacherUid)return;
+ if(!btn||!teacherUid||bulkConfirmRunning)return;
  if(!confirmAIDataUse())return;
  const uid=teacherUid;
  btn.disabled=true;message('AI 1차 채점 요청 중 · 완료되면 각 학생 답안 옆에 정답과 판단 근거가 표시됩니다…');
@@ -647,7 +702,7 @@ async function runAI(){
   aiResult=suggested;
   if(savedReview?.aiQuestionSignature!==currentQuestionSignature())reviewOverrides={};
   const entry=gradebookRows.find(row=>row.uid===uid);
-  if(entry)entry.aiStatus=currentAI()?'complete':'old';
+  if(entry)Object.assign(entry,aiGradebookMeta(suggested));
   showAI();showGradebook();
   message('✓ AI 1차 채점 완료. 학생별 답안 옆의 AI 판정과 근거를 확인하고, 주황색 문항의 정답 인정 여부를 선택하세요.');
  }catch(e){
@@ -655,6 +710,7 @@ async function runAI(){
  }finally{if(btn.isConnected)btn.disabled=false}
 }
 async function saveGrade(){
+ if(bulkConfirmRunning){message('일괄 확정이 진행 중입니다.');return;}
  const result=calculatedReview();
  if(!result){message('17문항 AI 1차 채점 결과가 있어야 자동 점수를 확정할 수 있습니다. 먼저 AI 채점을 실행해 주세요.');return}
  const ambiguous=result.ambiguousIds;
